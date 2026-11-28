@@ -13,6 +13,7 @@ import com.yorkyang2333.claudwecho.data.api.PersistentCookieJar
 import com.yorkyang2333.claudwecho.BuildConfig
 import retrofit2.converter.kotlinx.serialization.asConverterFactory
 import kotlinx.serialization.json.Json
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -20,6 +21,7 @@ import okhttp3.logging.HttpLoggingInterceptor
 import org.koin.android.ext.koin.androidApplication
 import org.koin.android.ext.koin.androidContext
 import org.koin.androidx.viewmodel.dsl.viewModel
+import org.koin.core.qualifier.named
 import org.koin.dsl.module
 import retrofit2.Retrofit
 
@@ -28,7 +30,7 @@ val networkModule = module {
         PersistentCookieJar(androidContext())
     }
 
-    single {
+    single(named("baseHttpClient")) {
         val context: android.content.Context = get()
         val defaultBaseUrlStr = if (BuildConfig.API_BASE_URL.isNotBlank()) {
             val url = BuildConfig.API_BASE_URL
@@ -56,9 +58,6 @@ val networkModule = module {
                 }
             }
             chain.proceed(request)
-        }        
-        val logging = HttpLoggingInterceptor().apply {
-            level = HttpLoggingInterceptor.Level.BODY
         }
         val ipv4PrioritizedDns = object : okhttp3.Dns {
             override fun lookup(hostname: String): List<java.net.InetAddress> {
@@ -67,6 +66,23 @@ val networkModule = module {
                 // Prioritizing IPv4 addresses prevents socket connection hangs and timeouts over Bluetooth.
                 return addresses.sortedBy { if (it is java.net.Inet4Address) 0 else 1 }
             }
+        }
+        OkHttpClient.Builder()
+            .cookieJar(get<PersistentCookieJar>())
+            .dns(ipv4PrioritizedDns)
+            .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+            .writeTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+            .connectionPool(okhttp3.ConnectionPool(15, 5, java.util.concurrent.TimeUnit.MINUTES))
+            .addInterceptor(dynamicBaseUrlInterceptor)
+            .build()
+    }
+
+    single {
+        val logging = HttpLoggingInterceptor().apply {
+            level = HttpLoggingInterceptor.Level.BODY
+            redactHeader("Cookie")
+            redactHeader("Set-Cookie")
         }
         val bluetoothCompatibilityRetryInterceptor = okhttp3.Interceptor { chain ->
             val request = chain.request()
@@ -92,15 +108,7 @@ val networkModule = module {
             }
             response ?: throw (exception ?: java.io.IOException("Unknown network error"))
         }
-        OkHttpClient.Builder()
-            .cookieJar(get<PersistentCookieJar>())
-            .dns(ipv4PrioritizedDns)
-            .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
-            .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
-            .writeTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
-            .connectionPool(okhttp3.ConnectionPool(15, 5, java.util.concurrent.TimeUnit.MINUTES))
-            .addInterceptor(dynamicBaseUrlInterceptor)
+        get<OkHttpClient>(named("baseHttpClient")).newBuilder()
             .addInterceptor(bluetoothCompatibilityRetryInterceptor)
             .addInterceptor(logging)
             .build()
@@ -117,9 +125,17 @@ val networkModule = module {
             "http://localhost/"
         }
         
+        val client = get<OkHttpClient>()
+        // A QR poll can consume a confirmation. Report transport failure before polling again.
+        val qrClient = get<OkHttpClient>(named("baseHttpClient")).newBuilder()
+            .retryOnConnectionFailure(false)
+            .build()
         Retrofit.Builder()
             .baseUrl(defaultUrl)
-            .client(get())
+            .callFactory(Call.Factory { request ->
+                val requestClient = if (request.url.encodedPath == "/login/qr/check") qrClient else client
+                requestClient.newCall(request)
+            })
             .addConverterFactory(json.asConverterFactory(contentType))
             .build()
     }
@@ -129,7 +145,7 @@ val networkModule = module {
     single { com.yorkyang2333.claudwecho.data.PlaybackStateManager(androidContext()) }
     single { com.yorkyang2333.claudwecho.data.LocalSearchHistoryManager(androidContext()) }
     single { com.yorkyang2333.claudwecho.data.SleepTimerManager(androidContext()) { getOrNull<androidx.media3.exoplayer.ExoPlayer>() } }
-    single { LoginRepository(get()) }
+    single { LoginRepository(get(), get<PersistentCookieJar>()) }
     single { MainRepository(get(), get()) }
     
     // ViewModels

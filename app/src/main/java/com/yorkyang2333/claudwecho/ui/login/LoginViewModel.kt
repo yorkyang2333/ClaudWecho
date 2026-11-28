@@ -8,7 +8,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 enum class LoginState {
@@ -32,46 +31,61 @@ class LoginViewModel(private val repository: LoginRepository) : ViewModel() {
     private val _errorMessage = MutableStateFlow<String?>(null)
     val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
 
-    private var qrCheckJob: Job? = null
-    private var unikey: String? = null
+    private var qrLoginJob: Job? = null
 
     fun loadQrCode() {
-        _uiState.value = LoginState.LOADING_QR
-        viewModelScope.launch {
-            val result = repository.getQrCodeData()
-            if (result != null) {
-                unikey = result.first
-                _qrCodeBase64.value = result.second
+        if (_uiState.value == LoginState.LOGGED_IN || qrLoginJob?.isActive == true) return
+        _errorMessage.value = null
+        qrLoginJob = viewModelScope.launch {
+            do {
+                _uiState.value = LoginState.LOADING_QR
+                val qrCode = repository.getQrCodeData()
+                if (qrCode == null) {
+                    showQrError("无法加载二维码，请重试")
+                    return@launch
+                }
+                val (key, image) = qrCode
+                _qrCodeBase64.value = image
                 _uiState.value = LoginState.QR_READY
-                startQrCheck()
-            } else {
-                _errorMessage.value = "Failed to load QR code"
-                _uiState.value = LoginState.ERROR
-            }
+            } while (pollQrAndShouldRefresh(key))
         }
     }
 
-    private fun startQrCheck() {
-        qrCheckJob?.cancel()
-        qrCheckJob = viewModelScope.launch {
-            while (isActive && unikey != null) {
-                val status = repository.checkQrStatus(unikey!!)
-                when (status) {
-                    800 -> {
-                        // Expired
-                        loadQrCode()
-                        break
-                    }
-                    803 -> {
-                        // Success
-                        _uiState.value = LoginState.LOGGED_IN
-                        break
-                    }
-                    // 801 = Waiting, 802 = Waiting for confirmation
+    private suspend fun pollQrAndShouldRefresh(key: String): Boolean {
+        var hadPollingFailure = false
+        var consecutiveFailures = 0
+        var status: Int?
+        do {
+            status = repository.checkQrStatus(key)
+            when (status) {
+                800, 803 -> break
+                801, 802 -> consecutiveFailures = 0
+                else -> {
+                    hadPollingFailure = true
+                    consecutiveFailures++
+                    if (consecutiveFailures == 3) break
                 }
-                delay(2000) // Poll every 2 seconds
             }
+            delay(2_000)
+        } while (true)
+
+        var hasSession = repository.hasAuthenticatedSession()
+        if (hasSession == null) {
+            delay(2_000)
+            hasSession = repository.hasAuthenticatedSession()
         }
+        when {
+            hasSession == true -> _uiState.value = LoginState.LOGGED_IN
+            status == 800 && hasSession == false && !hadPollingFailure -> return true
+            status == 803 -> showQrError("扫码已确认，但无法验证登录会话，请重试")
+            else -> showQrError("无法确认扫码结果，请重试")
+        }
+        return false
+    }
+
+    private fun showQrError(message: String) {
+        _errorMessage.value = message
+        _uiState.value = LoginState.ERROR
     }
 
     fun loginWithPhone(phone: String, pass: String) {
@@ -108,6 +122,7 @@ class LoginViewModel(private val repository: LoginRepository) : ViewModel() {
     }
     
     fun setPhoneInputState() {
+        qrLoginJob?.cancel()
         _uiState.value = LoginState.PHONE_INPUT
     }
 
@@ -115,11 +130,6 @@ class LoginViewModel(private val repository: LoginRepository) : ViewModel() {
         _uiState.value = LoginState.IDLE
         _qrCodeBase64.value = null
         _errorMessage.value = null
-        qrCheckJob?.cancel()
-    }
-
-    override fun onCleared() {
-        super.onCleared()
-        qrCheckJob?.cancel()
+        qrLoginJob?.cancel()
     }
 }

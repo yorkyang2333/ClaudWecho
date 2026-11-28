@@ -1,10 +1,14 @@
 package com.yorkyang2333.claudwecho.data
 
 import com.yorkyang2333.claudwecho.data.api.NeteaseApi
+import com.yorkyang2333.claudwecho.data.api.parseQrCookies
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.Cookie
+import okhttp3.CookieJar
 
-class LoginRepository(private val api: NeteaseApi) {
+class LoginRepository(private val api: NeteaseApi, private val cookieJar: CookieJar) {
     suspend fun getQrCodeData(): Pair<String, String>? = withContext(Dispatchers.IO) {
         try {
             val keyRes = api.getQrKey()
@@ -16,17 +20,38 @@ class LoginRepository(private val api: NeteaseApi) {
                 }
             }
             null
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             null
         }
     }
 
-    suspend fun checkQrStatus(key: String): Int = withContext(Dispatchers.IO) {
+    suspend fun checkQrStatus(key: String): Int? = withContext(Dispatchers.IO) {
         try {
-            val res = api.checkQr(key)
-            res.code // 800, 801, 802, 803
+            val response = api.checkQr(key)
+            val body = response.body() ?: return@withContext null
+            if (body.code == 803 && !body.cookie.isNullOrBlank()) {
+                val url = response.raw().request.url
+                val headerCookieNames = Cookie.parseAll(url, response.headers()).map { it.name }.toSet()
+                val bodyCookies = parseQrCookies(url, body.cookie).filterNot { it.name in headerCookieNames }
+                if (bodyCookies.isNotEmpty()) cookieJar.saveFromResponse(url, bodyCookies)
+            }
+            body.code
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            -1
+            null
+        }
+    }
+
+    suspend fun hasAuthenticatedSession(): Boolean? = withContext(Dispatchers.IO) {
+        try {
+            api.getLoginStatus().data.profile != null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            null
         }
     }
     

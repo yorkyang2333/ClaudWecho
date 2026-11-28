@@ -35,6 +35,7 @@ class PersistentCookieJar(context: Context) : CookieJar {
         }
     }
 
+    @Synchronized
     override fun saveFromResponse(url: HttpUrl, newCookies: List<Cookie>) {
         val host = url.host
         val currentCookies = cookies[host] ?: mutableListOf()
@@ -54,6 +55,7 @@ class PersistentCookieJar(context: Context) : CookieJar {
         }
     }
 
+    @Synchronized
     override fun loadForRequest(url: HttpUrl): List<Cookie> {
         val validCookies = mutableListOf<Cookie>()
         val hostCookies = cookies[url.host] ?: mutableListOf()
@@ -65,7 +67,7 @@ class PersistentCookieJar(context: Context) : CookieJar {
             if (cookie.expiresAt < System.currentTimeMillis()) {
                 iterator.remove()
                 changed = true
-            } else {
+            } else if (cookie.matches(url)) {
                 validCookies.add(cookie)
             }
         }
@@ -80,6 +82,7 @@ class PersistentCookieJar(context: Context) : CookieJar {
         return validCookies
     }
 
+    @Synchronized
     fun clear() {
         cookies.clear()
         sharedPreferences.edit {

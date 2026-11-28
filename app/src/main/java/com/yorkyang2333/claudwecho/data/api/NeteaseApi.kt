@@ -1,6 +1,7 @@
 package com.yorkyang2333.claudwecho.data.api
 
 import kotlinx.serialization.Serializable
+import retrofit2.Response
 import retrofit2.http.GET
 import retrofit2.http.Query
 
@@ -18,8 +19,9 @@ interface NeteaseApi {
     @GET("/login/qr/check")
     suspend fun checkQr(
         @Query("key") key: String,
+        @Query("noCookie") noCookie: Boolean = true,
         @Query("timestamp") timestamp: Long = System.currentTimeMillis()
-    ): QrCheckResponse
+    ): Response<QrCheckResponse>
 
     @GET("/login/cellphone")
     suspend fun loginCellphonePassword(
