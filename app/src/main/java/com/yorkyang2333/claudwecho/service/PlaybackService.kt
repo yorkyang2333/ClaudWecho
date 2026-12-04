@@ -1,6 +1,7 @@
 package com.yorkyang2333.claudwecho.service
 
 import androidx.media3.common.AudioAttributes
+import androidx.media3.common.BundleListRetriever
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
@@ -147,13 +148,13 @@ class PlaybackService : MediaSessionService() {
                             return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
                         }
                         PlaybackCommands.ACTION_PLAY_PLAYLIST -> {
-                            val itemBundles = args.getParcelableArrayList<android.os.Bundle>(
+                            val itemBinder = args.getBinder(
                                 PlaybackCommands.EXTRA_MEDIA_ITEMS
                             ) ?: return Futures.immediateFuture(
                                 SessionResult(SessionResult.RESULT_ERROR_BAD_VALUE)
                             )
                             val mediaItems = try {
-                                itemBundles.map(MediaItem::fromBundle)
+                                BundleListRetriever.getList(itemBinder).map(MediaItem::fromBundle)
                             } catch (_: Exception) {
                                 return Futures.immediateFuture(
                                     SessionResult(SessionResult.RESULT_ERROR_BAD_VALUE)

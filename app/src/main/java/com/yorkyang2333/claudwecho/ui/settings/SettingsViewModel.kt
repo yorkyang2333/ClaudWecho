@@ -11,12 +11,17 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import androidx.lifecycle.viewModelScope
+import androidx.media3.datasource.cache.SimpleCache
 
+import com.yorkyang2333.claudwecho.di.AUDIO_CACHE_DIRECTORY
 import com.yorkyang2333.claudwecho.di.DynamicLruCacheEvictor
+import java.io.File
 
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class SettingsViewModel(
     application: Application,
-    private val cacheEvictor: DynamicLruCacheEvictor? = null
+    private val cacheEvictor: DynamicLruCacheEvictor,
+    private val audioCache: Lazy<SimpleCache>
 ) : AndroidViewModel(application) {
     private val context: Application get() = getApplication()
     private val prefs = context.getSharedPreferences("settings_prefs", Context.MODE_PRIVATE)
@@ -95,7 +100,13 @@ class SettingsViewModel(
 
     fun clearCache() {
         viewModelScope.launch(Dispatchers.IO) {
-            deleteFolder(context.cacheDir)
+            val cache = audioCache.value
+            synchronized(cache) {
+                cache.keys.forEach(cache::removeResource)
+            }
+            context.cacheDir.listFiles()?.forEach { file ->
+                if (file != File(context.cacheDir, AUDIO_CACHE_DIRECTORY)) deleteFolder(file)
+            }
             deleteFolder(context.externalCacheDir)
             deleteFolder(context.codeCacheDir)
             calculateCacheSize()
@@ -147,7 +158,13 @@ class SettingsViewModel(
             putInt("audio_cache_limit_mb", limitMb)
         }
         _audioCacheLimitMb.value = limitMb
-        cacheEvictor?.maxBytes = limitMb * 1024 * 1024L
+        viewModelScope.launch(Dispatchers.IO) {
+            val cache = audioCache.value
+            synchronized(cache) {
+                cacheEvictor.updateLimit(cache, _audioCacheLimitMb.value * 1024 * 1024L)
+            }
+            calculateCacheSize()
+        }
     }
 
     fun toggleAudioCacheLimit() {

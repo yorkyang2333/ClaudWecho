@@ -1,24 +1,31 @@
 package com.yorkyang2333.claudwecho.di
 
-import androidx.core.net.toUri
 import android.content.Context
+import android.util.Log
 import androidx.media3.database.StandaloneDatabaseProvider
-import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.datasource.cache.Cache
+import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.CacheEvictor
 import androidx.media3.datasource.cache.CacheSpan
-import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.SimpleCache
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import com.yorkyang2333.claudwecho.data.MainRepository
+import com.yorkyang2333.claudwecho.data.SongStreamDataSource
+import com.yorkyang2333.claudwecho.data.SongStreamUrls
+import com.yorkyang2333.claudwecho.data.songIdForStream
+import okhttp3.OkHttpClient
 import org.koin.android.ext.koin.androidContext
+import org.koin.core.qualifier.named
 import org.koin.dsl.module
 import java.io.File
 import java.util.TreeSet
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class DynamicLruCacheEvictor(
-    @Volatile var maxBytes: Long
+    private var maxBytes: Long
 ) : CacheEvictor {
     private val leastRecentlyUsed = TreeSet<CacheSpan> { a, b ->
         if (a.lastTouchTimestamp != b.lastTouchTimestamp) {
@@ -55,14 +62,22 @@ class DynamicLruCacheEvictor(
         onSpanAdded(cache, newSpan)
     }
 
+    // Called while holding the same cache lock as the eviction callbacks.
+    fun updateLimit(cache: SimpleCache, maxBytes: Long) {
+        this.maxBytes = maxBytes
+        evictCache(cache, 0)
+    }
+
     private fun evictCache(cache: Cache, requiredBytes: Long) {
         while (currentSize + requiredBytes > maxBytes && leastRecentlyUsed.isNotEmpty()) {
-            val item = leastRecentlyUsed.first()
+            val sizeBeforeEviction = currentSize
             try {
-                cache.removeSpan(item)
-            } catch (e: Exception) {
-                // ignore
+                cache.removeSpan(leastRecentlyUsed.first())
+            } catch (e: Cache.CacheException) {
+                Log.w("AudioCache", "Unable to evict a cache span", e)
+                break
             }
+            if (currentSize == sizeBeforeEviction) break
         }
     }
 }
@@ -80,7 +95,7 @@ private fun createPlayerModule() = module {
 
     single {
         val context: Context = androidContext()
-        val cacheDir = File(context.cacheDir, "media_cache")
+        val cacheDir = File(context.cacheDir, AUDIO_CACHE_DIRECTORY)
         val evictor: DynamicLruCacheEvictor = get()
         val databaseProvider = StandaloneDatabaseProvider(context)
         
@@ -88,58 +103,32 @@ private fun createPlayerModule() = module {
     }
 
     single {
-        val context: Context = androidContext()
         val cache: SimpleCache = get()
-        val okHttpClient: okhttp3.OkHttpClient = get()
-        val httpDataSourceFactory = OkHttpDataSource.Factory(okHttpClient)
-            
+        val repository: MainRepository = get()
+        val urls = SongStreamUrls(repository)
+        // The API client's BODY logger drains the audio response before playback can read it.
+        val http = OkHttpDataSource.Factory(get<OkHttpClient>(named("baseHttpClient")))
         CacheDataSource.Factory()
             .setCache(cache)
-            .setUpstreamDataSourceFactory(httpDataSourceFactory)
+            .setCacheKeyFactory { spec ->
+                spec.key ?: songIdForStream(spec.uri)?.toString() ?: spec.uri.toString()
+            }
+            .setUpstreamDataSourceFactory { SongStreamDataSource(http.createDataSource(), urls) }
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
     }
 
     single {
         val context: Context = androidContext()
         val cacheDataSourceFactory: CacheDataSource.Factory = get()
-        val repository: com.yorkyang2333.claudwecho.data.MainRepository = get()
-        
-        val urlCache = java.util.concurrent.ConcurrentHashMap<Long, Pair<String, Long>>()
-        val urlCacheTtlMs = 30 * 60 * 1000L // 30 minutes
-
-        val resolvingDataSourceFactory = androidx.media3.datasource.ResolvingDataSource.Factory(
-            cacheDataSourceFactory,
-            androidx.media3.datasource.ResolvingDataSource.Resolver { dataSpec ->
-                val uri = dataSpec.uri
-                if (uri.scheme == "netease") {
-                    val id = uri.lastPathSegment?.toLongOrNull()
-                    if (id != null) {
-                        val now = System.currentTimeMillis()
-                        val cached = urlCache[id]
-                        val finalUrl = if (cached != null && (now - cached.second) < urlCacheTtlMs) {
-                            cached.first
-                        } else {
-                            var actualUrl: String? = null
-                            kotlinx.coroutines.runBlocking {
-                                actualUrl = repository.getSongUrl(id)
-                            }
-                            val resolved = actualUrl ?: "https://music.163.com/song/media/outer/url?id=${id}.mp3"
-                            urlCache[id] = Pair(resolved, now)
-                            android.util.Log.d("ResolvingDataSource", "Resolved URL for $id to $resolved")
-                            resolved
-                        }
-                        return@Resolver dataSpec.buildUpon()
-                            .setUri(finalUrl.toUri())
-                            .setKey(dataSpec.key ?: id.toString())
-                            .build()
-                    }
-                }
-                dataSpec
-            }
-        )
-        
         ExoPlayer.Builder(context)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(context).setDataSourceFactory(resolvingDataSourceFactory))
+            .setMediaSourceFactory(DefaultMediaSourceFactory(context).setDataSourceFactory(cacheDataSourceFactory))
+            .setLoadControl(
+                DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(30_000, 50_000, 1_000, 2_000)
+                    .build()
+            )
             .build()
     }
 }
+
+internal const val AUDIO_CACHE_DIRECTORY = "media_cache"

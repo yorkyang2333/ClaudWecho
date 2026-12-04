@@ -68,7 +68,8 @@ fun PlayerScreen(
     onMenuClick: () -> Unit = {},
     onSettingsClick: () -> Unit = {}
 ) {
-    val isPlaying by viewModel.isPlaying.collectAsState()
+    val playWhenReady by viewModel.playWhenReady.collectAsState()
+    val isBuffering by viewModel.isBuffering.collectAsState()
     val currentTitle by viewModel.currentTrackTitle.collectAsState()
     val currentArtist by viewModel.currentArtistName.collectAsState()
     val currentPosition by viewModel.currentPosition.collectAsState()
@@ -330,9 +331,22 @@ fun PlayerScreen(
                     containerColor = MaterialTheme.colorScheme.primary,
                     disabledContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
                 ) {
+                    if (isBuffering && playWhenReady) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(54.dp),
+                            colors = ProgressIndicatorDefaults.colors(
+                                indicatorColor = MaterialTheme.colorScheme.onPrimary
+                            ),
+                            strokeWidth = 3.dp
+                        )
+                    }
                     Icon(
-                        imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                        contentDescription = if (isPlaying) "Pause" else "Play",
+                        imageVector = if (playWhenReady) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                        contentDescription = when {
+                            isBuffering && playWhenReady -> "缓冲中，暂停"
+                            playWhenReady -> "暂停"
+                            else -> "播放"
+                        },
                         tint = if (currentTitle == null) Color.Gray else Color.White,
                         modifier = Modifier.size(36.dp)
                     )

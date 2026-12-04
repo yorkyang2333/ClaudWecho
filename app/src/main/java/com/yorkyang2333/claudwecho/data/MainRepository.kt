@@ -5,6 +5,7 @@ import com.yorkyang2333.claudwecho.data.api.Playlist
 import com.yorkyang2333.claudwecho.data.api.Song
 import com.yorkyang2333.claudwecho.data.api.SongDetail
 import com.yorkyang2333.claudwecho.data.api.UserProfile
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -78,9 +79,9 @@ class MainRepository(
         list
     }
 
-    private val cachedPlaylistTracks = mutableMapOf<Long, List<Song>>()
-    private val cachedPlaylistTitles = mutableMapOf<Long, String>()
-    private val cachedPlaylistDetails = mutableMapOf<Long, com.yorkyang2333.claudwecho.data.api.PlaylistDetail>()
+    private val cachedPlaylistTracks = ConcurrentHashMap<Long, List<Song>>()
+    private val cachedPlaylistTitles = ConcurrentHashMap<Long, String>()
+    private val cachedPlaylistDetails = ConcurrentHashMap<Long, com.yorkyang2333.claudwecho.data.api.PlaylistDetail>()
     private val cachedAlbumTitles = mutableMapOf<Long, String>()
     private val cachedAlbumTracks = mutableMapOf<Long, List<Song>>()
     private val cachedAlbumDetails = mutableMapOf<Long, com.yorkyang2333.claudwecho.data.api.Album>()
@@ -93,9 +94,7 @@ class MainRepository(
     fun getCachedDjRadioTitle(id: Long): String? = cachedDjRadioTitles[id]
 
     suspend fun getPlaylistDetail(id: Long, forceRefresh: Boolean = false): com.yorkyang2333.claudwecho.data.api.PlaylistDetail? = withContext(Dispatchers.IO) {
-        if (!forceRefresh && cachedPlaylistDetails.containsKey(id)) {
-            return@withContext cachedPlaylistDetails[id]
-        }
+        if (!forceRefresh) cachedPlaylistDetails[id]?.let { return@withContext it }
         try {
             val response = api.getPlaylistDetail(id)
             if (response.code == 200) {
@@ -109,15 +108,15 @@ class MainRepository(
                 }
                 detail
             } else null
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             null
         }
     }
 
     suspend fun getPlaylistTracks(id: Long, forceRefresh: Boolean = false): List<Song> = withContext(Dispatchers.IO) {
-        if (!forceRefresh && cachedPlaylistTracks.containsKey(id)) {
-            return@withContext cachedPlaylistTracks[id]!!
-        }
+        if (!forceRefresh) cachedPlaylistTracks[id]?.let { return@withContext it }
         val detail = getPlaylistDetail(id, forceRefresh)
         detail?.tracks ?: emptyList()
     }
@@ -169,7 +168,7 @@ class MainRepository(
     }
 
     private fun findFallbackSongDetail(id: Long): SongDetail? {
-        val song = cachedPlaylistTracks.values.flatten().firstOrNull { it.id == id }
+        val song = cachedPlaylistTracks.values.asSequence().flatten().firstOrNull { it.id == id }
             ?: cachedAlbumTracks.values.flatten().firstOrNull { it.id == id }
             ?: cachedDjRadioTracks.values.flatten().firstOrNull { it.id == id }
             ?: cachedDailyRecommend?.firstOrNull { it.id == id }
@@ -196,8 +195,10 @@ class MainRepository(
         try {
             val response = api.getSongUrl(id)
             if (response.code == 200 && response.data.isNotEmpty()) {
-                response.data.first().url
+                response.data.firstOrNull { it.id == id }?.url
             } else null
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             null
         }

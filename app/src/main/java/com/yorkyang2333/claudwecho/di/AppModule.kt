@@ -110,7 +110,13 @@ val networkModule = module {
         }
         get<OkHttpClient>(named("baseHttpClient")).newBuilder()
             .addInterceptor(bluetoothCompatibilityRetryInterceptor)
-            .addInterceptor(logging)
+            .addInterceptor { chain ->
+                val request = chain.request()
+                when (request.url.encodedPath) {
+                    "/playlist/detail", "/user/playlist", "/song/url/v1" -> chain.proceed(request)
+                    else -> logging.intercept(chain)
+                }
+            }
             .build()
     }
 
@@ -157,7 +163,9 @@ val networkModule = module {
     viewModel { com.yorkyang2333.claudwecho.ui.collection.MyCollectionViewModel(get()) }
     viewModel { com.yorkyang2333.claudwecho.ui.recommend.DailyRecommendViewModel(get()) }
     viewModel { com.yorkyang2333.claudwecho.ui.recent.RecentlyPlayedViewModel(get()) }
-    viewModel { com.yorkyang2333.claudwecho.ui.settings.SettingsViewModel(androidApplication(), get()) }
+    viewModel {
+        com.yorkyang2333.claudwecho.ui.settings.SettingsViewModel(androidApplication(), get(), lazy { get() })
+    }
     viewModel { com.yorkyang2333.claudwecho.ui.search.SearchViewModel(get(), get()) }
     viewModel { com.yorkyang2333.claudwecho.ui.songinfo.SongInfoViewModel(get()) }
     viewModel { com.yorkyang2333.claudwecho.ui.comment.CommentViewModel(get()) }

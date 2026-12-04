@@ -6,6 +6,8 @@ import androidx.lifecycle.viewModelScope
 import com.yorkyang2333.claudwecho.data.MainRepository
 import com.yorkyang2333.claudwecho.data.api.Song
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -14,7 +16,6 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import com.yorkyang2333.claudwecho.utils.PinyinUtil.getPinyinKey
 
 enum class SortMode { DEFAULT, TITLE, ALBUM, ARTIST }
 enum class SortOrder { ASC, DESC }
@@ -109,6 +110,7 @@ class PlaylistDetailViewModel(
     val resourceDetail: StateFlow<ResourceDetailInfo?> = _resourceDetail.asStateFlow()
 
     private var currentPlaylistId: Long = -1
+    private var playlistLoadJob: Job? = null
 
     private fun loadSortPrefs(id: Long) {
         val modeName = prefs.getString("sort_mode_$id", SortMode.DEFAULT.name) ?: SortMode.DEFAULT.name
@@ -129,25 +131,24 @@ class PlaylistDetailViewModel(
         }
     }
 
-    private suspend fun checkOwnership(playlistId: Long) {
-        val profile = repository.getLoginStatus()
-        if (profile != null) {
-            val pl = repository.getUserPlaylists(profile.userId)
-            val playlist = pl.find { it.id == playlistId }
-            val isOwned = playlist?.isCreatedBy(profile.userId) ?: false
-            _isOwnedPlaylist.value = isOwned
-        }
-    }
-
     fun loadPlaylist(id: Long, forceRefresh: Boolean = false) {
+        playlistLoadJob?.cancel()
+        if (currentPlaylistId != id) {
+            _originalSongs.value = emptyList()
+            _isOwnedPlaylist.value = false
+        }
         currentPlaylistId = id
         loadSortPrefs(id)
         if (forceRefresh || _originalSongs.value.isEmpty()) {
             _isLoading.value = true
         }
-        viewModelScope.launch {
-            checkOwnership(id)
+        playlistLoadJob = viewModelScope.launch {
+            val profileRequest = async { repository.getLoginStatus() }
             val detail = repository.getPlaylistDetail(id, forceRefresh)
+            if (detail == null && _resourceDetail.value?.id == id) {
+                _isLoading.value = false
+                return@launch
+            }
             val tracks = detail?.tracks ?: emptyList()
             _originalSongs.value = tracks
             val titleStr = detail?.name ?: repository.getCachedPlaylistTitle(id)
@@ -165,6 +166,16 @@ class PlaylistDetailViewModel(
                 type = "playlist"
             )
             _isLoading.value = false
+
+            val userId = profileRequest.await()?.userId
+            val ownerId = detail?.userId ?: detail?.creator?.userId
+            _isOwnedPlaylist.value = when {
+                userId == null -> false
+                ownerId != null -> ownerId == userId
+                else -> repository.getUserPlaylists(userId).any {
+                    it.id == id && it.isCreatedBy(userId)
+                }
+            }
         }
     }
 
@@ -326,7 +337,7 @@ class PlaylistDetailViewModel(
             for (c in text) {
                 val pinyins = net.sourceforge.pinyin4j.PinyinHelper.toHanyuPinyinStringArray(c)
                 if (pinyins != null && pinyins.isNotEmpty()) {
-                    sb.append(pinyins[0].replace(Regex("\\d"), ""))
+                    sb.append(pinyins[0].trimEnd { it in '0'..'9' })
                 } else {
                     sb.append(c)
                 }

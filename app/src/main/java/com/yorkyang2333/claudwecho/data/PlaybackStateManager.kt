@@ -4,6 +4,10 @@ import androidx.core.content.edit
 import android.content.Context
 import android.content.SharedPreferences
 import com.yorkyang2333.claudwecho.data.api.Song
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
@@ -14,16 +18,30 @@ class PlaybackStateManager(context: Context) {
     val currentTrackId = kotlinx.coroutines.flow.MutableStateFlow<Long?>(null)
     val isPersonalFmMode = kotlinx.coroutines.flow.MutableStateFlow(false)
 
-    fun saveState(songs: List<Song>, index: Int) {
-        try {
-            val jsonStr = json.encodeToString(songs)
-            prefs.edit {
-                putString("last_playlist", jsonStr)
-                putInt("last_index", index)
+    private data class QueueSnapshot(val songs: List<Song>, val index: Int)
+
+    private val pendingSaves = Channel<QueueSnapshot>(Channel.CONFLATED)
+
+    init {
+        CoroutineScope(Dispatchers.IO).launch {
+            var savedSongs: List<Song>? = null
+            for ((songs, index) in pendingSaves) {
+                try {
+                    val encoded = if (savedSongs !== songs) json.encodeToString(songs) else null
+                    prefs.edit {
+                        if (encoded != null) putString("last_playlist", encoded)
+                        putInt("last_index", index)
+                    }
+                    savedSongs = songs
+                } catch (e: kotlinx.serialization.SerializationException) {
+                    android.util.Log.w("PlaybackStateManager", "Could not save playback queue", e)
+                }
             }
-        } catch (e: Exception) {
-            // Ignore
         }
+    }
+
+    fun saveState(songs: List<Song>, index: Int) {
+        pendingSaves.trySend(QueueSnapshot(songs, index))
     }
 
     fun getLastPlaylist(): List<Song>? {

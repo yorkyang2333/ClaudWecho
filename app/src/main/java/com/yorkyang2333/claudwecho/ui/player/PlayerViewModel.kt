@@ -6,6 +6,7 @@ import android.content.Context
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.media3.common.BundleListRetriever
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
@@ -27,6 +28,8 @@ import com.yorkyang2333.claudwecho.data.LyricParser
 import com.yorkyang2333.claudwecho.data.api.Playlist
 import com.yorkyang2333.claudwecho.data.api.Song
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 
@@ -45,6 +48,12 @@ class PlayerViewModel(
 
     private val _isPlaying = MutableStateFlow(false)
     val isPlaying: StateFlow<Boolean> = _isPlaying.asStateFlow()
+
+    private val _playWhenReady = MutableStateFlow(false)
+    val playWhenReady: StateFlow<Boolean> = _playWhenReady.asStateFlow()
+
+    private val _isBuffering = MutableStateFlow(false)
+    val isBuffering: StateFlow<Boolean> = _isBuffering.asStateFlow()
 
     private val _currentTrackTitle = MutableStateFlow<String?>(null)
     val currentTrackTitle: StateFlow<String?> = _currentTrackTitle.asStateFlow()
@@ -149,12 +158,17 @@ class PlayerViewModel(
 
     private var pendingSongs: List<com.yorkyang2333.claudwecho.data.api.Song>? = null
     private var pendingIndex: Int = 0
+    private var playlistRequestJob: Job? = null
 
     val repeatMode = MutableStateFlow(playbackStateManager.getRepeatMode())
     val shuffleModeEnabled = MutableStateFlow(playbackStateManager.getShuffleMode())
 
     private fun setupPlayerListeners() {
-        player?.addListener(object : Player.Listener {
+        val controller = player ?: return
+        _isPlaying.value = controller.isPlaying
+        _playWhenReady.value = controller.playWhenReady
+        _isBuffering.value = controller.playbackState == Player.STATE_BUFFERING
+        controller.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 _isPlaying.value = isPlaying
             }
@@ -166,7 +180,11 @@ class PlayerViewModel(
                 _currentPosition.value = player?.currentPosition ?: 0L
             }
             override fun onPlaybackStateChanged(playbackState: Int) {
+                _isBuffering.value = playbackState == Player.STATE_BUFFERING
                 _currentPosition.value = player?.currentPosition ?: 0L
+            }
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                _playWhenReady.value = playWhenReady
             }
             override fun onMediaItemTransition(mediaItem: androidx.media3.common.MediaItem?, reason: Int) {
                 val currentOriginalIndex = player?.currentMediaItemIndex ?: 0
@@ -235,8 +253,13 @@ class PlayerViewModel(
                     val shuffleMode = playbackStateManager.getShuffleMode()
 
                     withContext(Dispatchers.Main) {
+                        if (playlistRequestJob != null || _currentPlaylist.value.isNotEmpty()) return@withContext
                         _currentPlaylist.value = lastPlaylist
-                        player?.setMediaItems(mediaItems, lastIndex, androidx.media3.common.C.TIME_UNSET)
+                        player?.setMediaItems(
+                            mediaItems,
+                            lastIndex.coerceIn(lastPlaylist.indices),
+                            androidx.media3.common.C.TIME_UNSET
+                        )
                         player?.repeatMode = repeatMode
                         player?.shuffleModeEnabled = shuffleMode
                         // Do NOT call player?.prepare() here on cold start.
@@ -314,13 +337,13 @@ class PlayerViewModel(
 
     fun playOrPause() {
         player?.let {
-            if (it.isPlaying) {
-                it.pause()
-            } else {
-                if (it.playbackState == Player.STATE_IDLE) {
+            when {
+                it.playbackState == Player.STATE_IDLE -> {
                     it.prepare()
+                    it.play()
                 }
-                it.play()
+                it.playWhenReady -> it.pause()
+                else -> it.play()
             }
         }
     }
@@ -377,6 +400,7 @@ class PlayerViewModel(
     }
     
     fun clearQueue() {
+        playlistRequestJob?.cancel()
         player?.clearMediaItems()
         _currentPlaylist.value = emptyList()
         playbackStateManager.saveState(emptyList(), 0)
@@ -524,29 +548,41 @@ class PlayerViewModel(
     }
 
     fun playPlaylist(songs: List<com.yorkyang2333.claudwecho.data.api.Song>, startIndex: Int) {
+        if (songs.isEmpty()) return
         _isPersonalFmMode.value = false
-        _currentPlaylist.value = songs
+        val player = player
         if (player == null) {
             pendingSongs = songs
             pendingIndex = startIndex
             return
         }
-        
-        val mediaItems = songs.map { song ->
-            song.toMediaItem()
+        playlistRequestJob?.cancel()
+        playlistRequestJob = viewModelScope.launch {
+            val items = withContext(Dispatchers.Default) {
+                BundleListRetriever(songs.map { song ->
+                    ensureActive()
+                    song.toMediaItem().toBundleIncludeLocalConfiguration()
+                })
+            }
+            val command = SessionCommand(PlaybackCommands.ACTION_PLAY_PLAYLIST, android.os.Bundle.EMPTY)
+            val args = android.os.Bundle().apply {
+                putBinder(PlaybackCommands.EXTRA_MEDIA_ITEMS, items)
+                putInt(PlaybackCommands.EXTRA_START_INDEX, startIndex)
+                putInt(PlaybackCommands.EXTRA_REPEAT_MODE, playbackStateManager.getRepeatMode())
+                putBoolean(PlaybackCommands.EXTRA_SHUFFLE_ENABLED, playbackStateManager.getShuffleMode())
+            }
+            _currentPlaylist.value = songs
+            val result = player.sendCustomCommand(command, args)
+            result.addListener({
+                try {
+                    if (result.get().resultCode != androidx.media3.session.SessionResult.RESULT_SUCCESS) {
+                        android.util.Log.e("PlayerViewModel", "Playback service rejected the playlist")
+                    }
+                } catch (e: Exception) {
+                    android.util.Log.e("PlayerViewModel", "Playback service could not open the playlist", e)
+                }
+            }, MoreExecutors.directExecutor())
         }
-        
-        val command = SessionCommand(PlaybackCommands.ACTION_PLAY_PLAYLIST, android.os.Bundle.EMPTY)
-        val args = android.os.Bundle().apply {
-            putParcelableArrayList(
-                PlaybackCommands.EXTRA_MEDIA_ITEMS,
-                ArrayList(mediaItems.map { it.toBundleIncludeLocalConfiguration() })
-            )
-            putInt(PlaybackCommands.EXTRA_START_INDEX, startIndex)
-            putInt(PlaybackCommands.EXTRA_REPEAT_MODE, playbackStateManager.getRepeatMode())
-            putBoolean(PlaybackCommands.EXTRA_SHUFFLE_ENABLED, playbackStateManager.getShuffleMode())
-        }
-        player?.sendCustomCommand(command, args)
     }
 
     fun playPersonalFm() {
@@ -554,7 +590,8 @@ class PlayerViewModel(
         player?.repeatMode = Player.REPEAT_MODE_OFF
         player?.shuffleModeEnabled = false
         
-        viewModelScope.launch {
+        playlistRequestJob?.cancel()
+        playlistRequestJob = viewModelScope.launch {
             val songs = repository.getPersonalFm()
             if (songs.isNotEmpty()) {
                 _currentPlaylist.value = songs
